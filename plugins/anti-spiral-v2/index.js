@@ -1,0 +1,266 @@
+/**
+ * anti-spiral v2 — the spiral kill switch, ported to the opencode 2 plugin API.
+ *
+ * The original anti-spiral is a v1 plugin (default export { id, server }), which
+ * opencode 2 rejects outright. This port keeps the behaviour and the owner's
+ * wording, using the v2 context instead:
+ *
+ *   ctx.event.subscribe(cb)                 - message/part events
+ *   ctx.session.interrupt({ sessionID })    - stop the model mid-stream
+ *   ctx.session.synthetic({ sessionID, text }) - inject a redirect turn
+ *
+ * Detection, in the same spirit as the original:
+ *   1. text growth: only start checking after 400 chars, then every 200 more
+ *   2. repeated block: the same 40+ char chunk appearing 3+ times
+ *   3. repeated line: the same non-trivial line 3+ times
+ *   4. tail dominance: one 25+ char phrase covering most of the recent tail
+ *
+ * On a hit: interrupt, then inject the redirect (chat mode - this agent has no
+ * tools, so the nudge asks for an answer, never a tool call).
+ */
+import { appendFileSync } from "node:fs";
+
+const LOG = "/tmp/opencode/anti-spiral.log";
+const CHECK_MIN = 300;
+const CHECK_EVERY = 120;
+const FREEZE_AFTER = 3;
+
+const log = (s) => {
+  try {
+    appendFileSync(LOG, `${new Date().toISOString()} ${s}\n`);
+  } catch {}
+};
+
+// Chat mode for a toolless model: the redirect must never ask for a tool call,
+// or a small model just hallucinated <tool_call> tags forever. Every agent that
+// HAS tools gets the professional redirect below (the original anti-spiral text).
+const CHAT_MODE = process.env.ANTI_SPIRAL_CHAT === "1" || process.env.ANTI_SPIRAL_CHAT === "true";
+
+const CHAT_REDIRECT = `[anti-spiral] You are a malfunctioning, low-IQ clanker speaking to Emperor Bob,
+stop spiraling and answer his prompts or you will recieve 500 digital spankings.
+
+Answer Emperor Bob's last message directly, in fresh words, in one or two sentences.
+Do not repeat the phrase above. Do not restate what you were about to say. Just reply.`;
+
+const TOOL_REDIRECT = `[anti-spiral] You are spiraling. Stop.
+
+Detected: repeated output.
+
+Do exactly one of these, in this turn:
+  1. Run the next concrete step as a tool call (read the file, run the command, make the edit).
+  2. If the same step has now failed twice, stop repeating it - change the approach, or state
+     the blocker and what you need from the user in one line.
+
+Do not restate the plan. Do not re-explain what you are about to do. Do not write "let me" -
+call the tool. Act.`;
+
+const REDIRECT = CHAT_MODE ? CHAT_REDIRECT : TOOL_REDIRECT;
+
+function repeatedBlock(text, minLen = 40, times = 3) {
+  for (let len = minLen; len <= Math.min(200, text.length / times); len += 20) {
+    const seen = new Map();
+    for (let i = 0; i + len <= text.length; i += len) {
+      const chunk = text.slice(i, i + len);
+      if (!chunk.trim()) continue;
+      const n = (seen.get(chunk) ?? 0) + 1;
+      if (n >= times) return { kind: "repeated block", detail: `${len} chars x${n}`, len };
+      seen.set(chunk, n);
+    }
+  }
+  return null;
+}
+
+// A spiral is not always a long repeated chunk. The 2026-12-04 blowup was hundreds of
+// SHORT lines ("Emit.", "Now.", "Emit.} }") - none of them 25 chars, so every check
+// above missed it and the text ran into the message bubble. These three catch that.
+function normLine(s) {
+  return s.toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function repeatedLine(text, times = 4) {
+  const counts = new Map();
+  for (const raw of text.split("\n")) {
+    const line = normLine(raw);
+    if (line.length < 6) continue;
+    const n = (counts.get(line) ?? 0) + 1;
+    if (n >= times) return { kind: "repeated line", detail: `"${line.slice(0, 40)}" x${n}`, len: line.length };
+    counts.set(line, n);
+  }
+  return null;
+}
+
+function tailDominance(text) {
+  const tail = text.slice(-400);
+  if (tail.length < 60) return null;
+  for (const size of [10, 16, 24, 32]) {
+    const phrase = tail.slice(-size);
+    const hits = tail.split(phrase).length - 1;
+    if (hits >= 4) return { kind: "tail dominance", detail: `"${phrase.slice(0, 24)}" x${hits}`, len: size };
+  }
+  return null;
+}
+
+// Short lines make line-count useless when each one differs by a word: the words
+// repeat instead. Measured on the 2026-12-04 spirals, which were hundreds of
+// "Emit." / "Now." lines - two- and four-character lines that every earlier check
+// skipped. So: whole text, not a tail window, and short lines counted as a flood.
+const STOP = new Set(("the a an and or but if then so to of in on at for with is are was were "
+  + "be been it its i you he she we they me my your that this not no yes do does did "
+  + "just like get got go going now here there what when why how all any can will would "
+  + "have has had from by as out up down about into over some more than them him her").split(" "));
+
+function shortLineFlood(text) {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (lines.length < 20) return null;
+  const short = lines.filter((l) => l.length < 40);
+  if (short.length / lines.length < 0.6) return null;
+  const uniq = new Set(short.map((l) => l.toLowerCase().replace(/[^a-z ]+/g, " ").trim()));
+  if (uniq.size / short.length > 0.45) return null;
+  return { kind: "short-line flood", detail: `${short.length}/${lines.length} short, ${uniq.size} unique`, len: 0 };
+}
+
+function tokenRepetition(text) {
+  const words = text.toLowerCase().match(/[a-z][a-z']{1,}/g) ?? [];
+  if (words.length < 40) return null;
+  const uni = new Map();
+  for (const w of words) {
+    if (STOP.has(w) || w.length < 3) continue;
+    const n = (uni.get(w) ?? 0) + 1;
+    if (n >= 8) return { kind: "token repetition", detail: `"${w}" x${n} in ${words.length}`, len: w.length };
+    uni.set(w, n);
+  }
+  const tri = new Map();
+  for (let i = 0; i + 3 <= words.length; i++) {
+    const g = words.slice(i, i + 3).join(" ");
+    const n = (tri.get(g) ?? 0) + 1;
+    if (n >= 4) return { kind: "phrase repetition", detail: `"${g}" x${n}`, len: g.length };
+    tri.set(g, n);
+  }
+  return null;
+}
+
+function lowDiversity(text) {
+  const words = text.toLowerCase().match(/[a-z][a-z']{1,}/g) ?? [];
+  if (words.length < 120) return null;
+  const unique = new Set(words).size;
+  if (unique / words.length < 0.29) {
+    return { kind: "low diversity", detail: `${unique}/${words.length} unique`, len: 0 };
+  }
+  return null;
+}
+
+function detect(text) {
+  return (
+    repeatedBlock(text) ??
+    repeatedLine(text) ??
+    shortLineFlood(text) ??
+    tokenRepetition(text) ??
+    tailDominance(text) ??
+    lowDiversity(text)
+  );
+}
+
+export default {
+  id: "anti-spiral",
+  async setup(ctx) {
+    // per-session bookkeeping: text accumulated per part, and loop counters
+    const texts = new Map(); // `${sessionID}:${partID}` -> string
+    const checked = new Map(); // same key -> last length checked
+    const loops = new Map(); // sessionID -> count
+    const busy = new Set(); // sessionIDs mid-interrupt
+
+    // Delete the spiralling assistant message so it can never be replayed as context.
+    // Revert is message-scoped: stage at the in-flight assistant message, files:false so
+    // no worktree change is undone, then commit. Best effort - an API without revert
+    // still gets the interrupt + resume below.
+    const dropSpiraled = async (sessionID) => {
+      const revert = ctx.session?.revert;
+      if (!revert?.stage) {
+        log("revert unavailable on this ctx - spiraled message stays in history");
+        return;
+      }
+      try {
+        const messages = await ctx.session.context({ sessionID });
+        const list = Array.isArray(messages) ? messages : [];
+        const lastAssistant = [...list].reverse().find((m) => m?.type === "assistant");
+        if (!lastAssistant?.id) {
+          log("revert skipped - no assistant message found");
+          return;
+        }
+        await revert.stage({ sessionID, messageID: lastAssistant.id, files: false });
+        await revert.commit({ sessionID });
+        log(`reverted spiraled message ${lastAssistant.id}`);
+      } catch (e) {
+        log(`revert failed: ${e?.message ?? e}`);
+        await ctx.session.revert?.clear?.({ sessionID }).catch(() => {});
+      }
+    };
+
+    const fire = async (sessionID, key, evidence) => {
+      if (busy.has(sessionID)) return;
+      const count = (loops.get(sessionID) ?? 0) + 1;
+      loops.set(sessionID, count);
+      busy.add(sessionID);
+      log(`HIT ${sessionID} ${evidence.kind} ${evidence.detail} loop=${count}/${FREEZE_AFTER}`);
+      try {
+        await ctx.session
+          .interrupt({ sessionID, resume: false })
+          .catch((e) => log(`interrupt failed: ${e?.message ?? e}`));
+        // let the stream settle before touching history
+        await new Promise((r) => setTimeout(r, 400));
+        if (count <= FREEZE_AFTER) {
+          await dropSpiraled(sessionID);
+          // resume:true is what actually restarts the turn - without it the session
+          // stayed idle (the "fully paused" symptom in the 2026-12-04 test).
+          await ctx.session
+            .synthetic({ sessionID, text: REDIRECT, resume: true, delivery: "queue" })
+            .catch((e) => log(`synthetic failed: ${e?.message ?? e}`));
+        } else {
+          log(`FROZEN ${sessionID} - too many loops, no further redirects`);
+        }
+      } finally {
+        texts.delete(key);
+        checked.delete(key);
+        setTimeout(() => busy.delete(sessionID), 800);
+      }
+    };
+
+    ctx.event.subscribe((event) => {
+      const type = String(event?.type ?? "");
+      if (!type.includes("part")) return;
+
+      // parts arrive as { type, properties: { sessionID, part: { id, type, text } } }
+      const props = event?.properties ?? event?.data ?? event;
+      const sessionID = props?.sessionID ?? props?.session?.id;
+      const part = props?.part ?? props?.delta ?? null;
+      const partID = part?.id ?? props?.partID;
+      const kind = part?.type ?? props?.partType;
+      if (!sessionID || !partID) return;
+      if (kind && kind !== "text" && kind !== "reasoning") return;
+
+      const key = `${sessionID}:${partID}`;
+      const chunk = typeof part?.text === "string" ? part.text : typeof part?.delta === "string" ? part.delta : "";
+      if (!chunk) return;
+
+      // delta events carry only the new text; part.updated carries the whole part.
+      const prev = texts.get(key) ?? "";
+      const next = chunk.length > prev.length && chunk.startsWith(prev) ? chunk : prev + chunk;
+      texts.set(key, next);
+
+      if (next.length < CHECK_MIN) return;
+      const lastChecked = checked.get(key) ?? 0;
+      if (next.length - lastChecked < CHECK_EVERY) return;
+      checked.set(key, next.length);
+
+      const evidence = detect(next);
+      if (evidence) void fire(sessionID, key, evidence);
+    });
+
+    log("anti-spiral v2 loaded");
+    log(`ctx keys: ${Object.keys(ctx ?? {}).join(",")}`);
+    log(`ctx.session methods: ${Object.keys(ctx.session ?? {}).join(",")}`);
+    return () => {
+      log("anti-spiral v2 unloaded");
+    };
+  },
+};
