@@ -262,6 +262,25 @@ exist next to it).
 loaded by anything — do not install it, and it was left in JavaScript on purpose (it is a
 frozen historical artefact, not source).
 
+## plugins/anti-spiral-v2/ — the OpenCode V2 port
+
+OpenCode V2 rejects a V1 plugin (`{ id, server }`). `plugins/anti-spiral-v2/index.js` is the
+V2 port in use on this machine: same detector family, plus what the 2026-12-04 escapes taught.
+
+- **Whole-text checks.** The first escape was hundreds of 3-5 character lines ("Emit.",
+  "Now.") that every earlier check skipped: the repeated-line floor was 6 characters and the
+  only token check looked at a 500-character tail. Detection now runs over the whole part —
+  short-line flood (60% of 20+ lines under 40 characters with <45% unique), stopword-filtered
+  token repetition at 8 occurrences, whole-text low diversity.
+- **It deletes, it does not pause.** On a hit: `interrupt({ resume: false })`, then the
+  spiralling assistant message is removed with `revert.stage` + `revert.commit` (`files:false`,
+  so no worktree change is undone), then a redirect is sent with `resume: true`. Without
+  `resume: true` the session went idle instead of continuing — the "fully paused" symptom.
+
+`node plugins/anti-spiral-v2/test.mjs` drives three shapes (tiny-line flood, one word
+hammered past 500 characters, ordinary prose) and asserts the first two interrupt and the
+third stays silent.
+
 ## Source layout
 
 ```
