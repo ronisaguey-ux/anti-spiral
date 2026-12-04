@@ -81,7 +81,7 @@ function repeatedLine(text, times = 4) {
   const counts = new Map();
   for (const raw of text.split("\n")) {
     const line = normLine(raw);
-    if (line.length < 6) continue;
+    if (line.length < 3) continue;
     const n = (counts.get(line) ?? 0) + 1;
     if (n >= times) return { kind: "repeated line", detail: `"${line.slice(0, 40)}" x${n}`, len: line.length };
     counts.set(line, n);
@@ -149,9 +149,31 @@ function lowDiversity(text) {
   return null;
 }
 
+// The 2026-12-04 reasoning spirals were one short token ("Emit.") dropped between
+// paragraphs of otherwise varied prose, so neither the line floor (>=3 chars now)
+// nor the flood ratio (unique lines) fired. Count the token itself: any single
+// non-stopword appearing 10+ times in the last 2000 chars is a loop, whatever the
+// surrounding prose looks like.
+const SHORT_STOP = new Set(("the a an and or but if then so to of in on at for with is are was were be been it its i you he she we they me my your that this not no yes do does did just like get got go going now here there what when why how all any can will would have has had from by as out up down about into over some more than them him her").split(" "));
+
+function repeatedShortToken(text) {
+  const tail = text.slice(-2000).toLowerCase();
+  const words = tail.match(/[a-z][a-z']+/g) ?? [];
+  if (words.length < 20) return null;
+  const counts = new Map();
+  for (const w of words) {
+    if (SHORT_STOP.has(w) || w.length < 2) continue;
+    const n = (counts.get(w) ?? 0) + 1;
+    if (n >= 10) return { kind: "short token burst", detail: `"${w}" x${n} in ${words.length}`, len: w.length };
+    counts.set(w, n);
+  }
+  return null;
+}
+
 function detect(text) {
   return (
     repeatedBlock(text) ??
+    repeatedShortToken(text) ??
     repeatedLine(text) ??
     shortLineFlood(text) ??
     tokenRepetition(text) ??
