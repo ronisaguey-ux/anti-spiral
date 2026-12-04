@@ -241,9 +241,13 @@ export default {
 
     const dropSpiraled = async (sessionID) => {
       try {
-        const ctxx = await ctx.session.context({ sessionID }).catch(() => null);
-        const list = Array.isArray(ctxx) ? ctxx : [];
-        const lastAssistant = [...list].reverse().find((m) => m?.type === "assistant");
+        const api0 = await apiBase();
+        if (!api0) return;
+        // ctx.session.context is missing on some builds; the HTTP list is newest-first.
+        const lr = await fetch(`${api0.url}/api/session/${sessionID}/message?limit=8`, { headers: { Authorization: api0.auth } });
+        const body = lr.ok ? await lr.json().catch(() => null) : null;
+        const list = Array.isArray(body?.data) ? body.data : [];
+        const lastAssistant = list.find((m) => m?.type === "assistant");
         if (!lastAssistant?.id) {
           log("revert skipped - no assistant message found");
           return;
