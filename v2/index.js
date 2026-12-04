@@ -209,32 +209,59 @@ export default {
     const checked = new Map(); // same key -> last length checked
     const loops = new Map(); // sessionID -> count
     const busy = new Set(); // sessionIDs mid-interrupt
+    const dbg = new Map(); // partID -> last logged length
+    const seenTypes = new Set();
     const toolHist = new Map(); // sessionID -> recent tool-call signatures
 
     // Delete the spiralling assistant message so it can never be replayed as context.
     // Revert is message-scoped: stage at the in-flight assistant message, files:false so
     // no worktree change is undone, then commit. Best effort - an API without revert
     // still gets the interrupt + resume below.
-    const dropSpiraled = async (sessionID) => {
-      const revert = ctx.session?.revert;
-      if (!revert?.stage) {
-        log("revert unavailable on this ctx - spiraled message stays in history");
-        return;
-      }
+    // ctx.session has no revert, so the deletion goes through the server's own HTTP API.
+    // Credentials come from the service file the CLI writes for this user.
+    let apiAuth = null;
+    const apiBase = async () => {
+      if (apiAuth) return apiAuth;
       try {
-        const messages = await ctx.session.context({ sessionID });
-        const list = Array.isArray(messages) ? messages : [];
+        const { readFileSync } = await import("node:fs");
+        const { homedir } = await import("node:os");
+        const path = `${homedir()}/.local/state/opencode/service.json`;
+        const d = JSON.parse(readFileSync(path, "utf8"));
+        const url = String(d.url || "").replace("0.0.0.0", "127.0.0.1");
+        apiAuth = { url, auth: "Basic " + Buffer.from(`opencode:${d.password ?? ""}`).toString("base64") };
+      } catch (e) {
+        log(`api auth unavailable: ${e?.message ?? e}`);
+        apiAuth = false;
+      }
+      return apiAuth;
+    };
+
+    const dropSpiraled = async (sessionID) => {
+      try {
+        const ctxx = await ctx.session.context({ sessionID }).catch(() => null);
+        const list = Array.isArray(ctxx) ? ctxx : [];
         const lastAssistant = [...list].reverse().find((m) => m?.type === "assistant");
         if (!lastAssistant?.id) {
           log("revert skipped - no assistant message found");
           return;
         }
-        await revert.stage({ sessionID, messageID: lastAssistant.id, files: false });
-        await revert.commit({ sessionID });
-        log(`reverted spiraled message ${lastAssistant.id}`);
+        const api = await apiBase();
+        if (!api) return;
+        const h = { Authorization: api.auth, "Content-Type": "application/json" };
+        const stage = await fetch(`${api.url}/api/session/${sessionID}/revert/stage`, {
+          method: "POST",
+          headers: h,
+          body: JSON.stringify({ messageID: lastAssistant.id, files: false }),
+        });
+        if (!stage.ok) {
+          log(`revert stage ${stage.status}: ${(await stage.text()).slice(0, 120)}`);
+          await fetch(`${api.url}/api/session/${sessionID}/revert`, { method: "DELETE", headers: h }).catch(() => {});
+          return;
+        }
+        const commit = await fetch(`${api.url}/api/session/${sessionID}/revert/commit`, { method: "POST", headers: h });
+        log(`reverted ${lastAssistant.id} commit=${commit.status}`);
       } catch (e) {
         log(`revert failed: ${e?.message ?? e}`);
-        await ctx.session.revert?.clear?.({ sessionID }).catch(() => {});
       }
     };
 
@@ -267,18 +294,18 @@ export default {
       }
     };
 
-    ctx.event.subscribe((event) => {
-      const type = String(event?.type ?? "");
+    const onEvent = (event) => {
+      const type = String(event?.type ?? "").replace(/^session\.next\./, "session.");
 
-      // opencode 2 real stream: session.next.{text,reasoning}.delta with
+      // opencode 2 real stream: session.{text,reasoning}.delta (older builds: session.next.*) with
       // data:{sessionID, assistantMessageID, textID|reasoningID, delta}. The old handler
       // only matched "part" events, which the live runtime never emits - so the guard
       // loaded fine, passed every synthetic test, and never saw a real session.
-      if (type.startsWith("session.next.")) {
+      if (/^session\.(text|reasoning|tool)\./.test(type)) {
         const d = event?.data ?? {};
         const sid = d.sessionID;
         if (!sid) return;
-        if (type === "session.next.tool.called") {
+        if (type === "session.tool.called") {
           const sig = JSON.stringify([d.name ?? d.tool ?? d.toolName, d.input ?? d.args ?? d.arguments ?? null]);
           const hist = (toolHist.get(sid) ?? []).concat(sig).slice(-8);
           toolHist.set(sid, hist);
@@ -289,10 +316,10 @@ export default {
           }
           return;
         }
-        const isText = type === "session.next.text.delta";
-        const isReason = type === "session.next.reasoning.delta";
+        const isText = type === "session.text.delta";
+        const isReason = type === "session.reasoning.delta";
         if (!isText && !isReason) {
-          if (type === "session.next.text.ended" || type === "session.next.reasoning.ended") {
+          if (type === "session.text.ended" || type === "session.reasoning.ended") {
             const k = `${sid}:${d.textID ?? d.reasoningID}`;
             texts.delete(k); checked.delete(k);
           }
@@ -310,6 +337,10 @@ export default {
         if (nx.length - (checked.get(k) ?? 0) < CHECK_EVERY) return;
         checked.set(k, nx.length);
         const ev = detect(nx);
+        if (nx.length - (dbg.get(k) ?? 0) >= 400) {
+          dbg.set(k, nx.length);
+          log(`DBG ${type} len=${nx.length} ${ev?.kind ?? "-"}`);
+        }
         if (ev) void fire(sid, k, ev);
         return;
       }
@@ -347,7 +378,30 @@ export default {
 
       const evidence = detect(next);
       if (evidence) void fire(sessionID, key, evidence);
-    });
+    };
+
+    // docs: subscribe(options) returns an async iterable. The callback form was
+    // silently ignored here, so the guard loaded, passed its tests and never saw a
+    // real session. Use the iterator when one comes back, else fall back to a cb.
+    let stream;
+    try {
+      stream = ctx.event.subscribe({});
+    } catch (e) {
+      log(`subscribe(options) failed: ${e?.message ?? e}`);
+    }
+    if (stream && typeof stream[Symbol.asyncIterator] === "function") {
+      log("event delivery: async iterator");
+      void (async () => {
+        try {
+          for await (const event of stream) onEvent(event);
+        } catch (e) {
+          log(`event stream ended: ${e?.message ?? e}`);
+        }
+      })();
+    } else {
+      log("event delivery: callback");
+      ctx.event.subscribe(onEvent);
+    }
 
     log("anti-spiral v2 loaded");
     log(`ctx keys: ${Object.keys(ctx ?? {}).join(",")}`);
