@@ -207,8 +207,11 @@ export default {
     // per-session bookkeeping: text accumulated per part, and loop counters
     const texts = new Map(); // `${sessionID}:${partID}` -> string
     const checked = new Map(); // same key -> last length checked
-    const loops = new Map(); // sessionID -> count
-    const busy = new Set(); // sessionIDs mid-interrupt
+    // Shared on globalThis: the host loads this plugin twice (and again on every hot
+    // reload), and per-instance state meant both instances fired on one spiral.
+    const G = (globalThis.__antiSpiralV2 ??= { loops: new Map(), busy: new Set(), lastFire: new Map() });
+    const loops = G.loops; // sessionID -> count
+    const busy = G.busy; // sessionIDs mid-interrupt
     const dbg = new Map(); // partID -> last logged length
     const seenTypes = new Set();
     const toolHist = new Map(); // sessionID -> recent tool-call signatures
@@ -267,6 +270,12 @@ export default {
 
     const fire = async (sessionID, key, evidence) => {
       if (busy.has(sessionID)) return;
+      // A hit right after another is the same spiral still draining its stream.
+      if (Date.now() - (G.lastFire.get(sessionID) ?? 0) < 3000) return;
+      G.lastFire.set(sessionID, Date.now());
+      const prevT = G.lastFire.get(sessionID + ":prev") ?? 0;
+      if (Date.now() - prevT > 600000) loops.set(sessionID, 0);
+      G.lastFire.set(sessionID + ":prev", Date.now());
       const count = (loops.get(sessionID) ?? 0) + 1;
       loops.set(sessionID, count);
       busy.add(sessionID);
@@ -327,7 +336,8 @@ export default {
         }
         const pid = d.textID ?? d.reasoningID;
         const k = `${sid}:${pid}`;
-        const nx = (texts.get(k) ?? "") + (d.delta ?? "");
+        let nx = (texts.get(k) ?? "") + (d.delta ?? "");
+        if (nx.length > 30000) { nx = nx.slice(-20000); checked.set(k, 0); }
         texts.set(k, nx);
         if (nx.length > 40) {
           const leak = leakedToolCall(nx);
@@ -393,14 +403,16 @@ export default {
       log("event delivery: async iterator");
       void (async () => {
         try {
-          for await (const event of stream) onEvent(event);
+          for await (const event of stream) {
+            try { onEvent(event); } catch (e) { log(`handler error: ${e?.message ?? e}`); }
+          }
         } catch (e) {
           log(`event stream ended: ${e?.message ?? e}`);
         }
       })();
     } else {
       log("event delivery: callback");
-      ctx.event.subscribe(onEvent);
+      ctx.event.subscribe((e) => { try { onEvent(e); } catch (x) { log(`handler error: ${x?.message ?? x}`); } });
     }
 
     log("anti-spiral v2 loaded");
