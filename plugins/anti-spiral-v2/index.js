@@ -154,6 +154,25 @@ function lowDiversity(text) {
 // nor the flood ratio (unique lines) fired. Count the token itself: any single
 // non-stopword appearing 10+ times in the last 2000 chars is a loop, whatever the
 // surrounding prose looks like.
+// A spiral sometimes leaks the tool-call syntax into the message text instead of
+// emitting a real call: "<tool_call>", "antml:invoke", or a bare `shell({...})`
+// block on its own line. That is never prose, so it trips immediately - no length
+// gate, no repeat count. This is the failure the owner saw as "calling tool calls
+// as raw text".
+function leakedToolCall(text) {
+  const tail = text.slice(-1200);
+  if (/<tool_call|<\/?(?:invoke|function_calls)|antml:/i.test(tail)) {
+    return { kind: "leaked tool call", detail: "tool-call markup in message text", len: 0 };
+  }
+  const lines = tail.split("\n").filter((l) => l.trim());
+  for (const line of lines) {
+    if (/^\s*[a-z_]{2,20}\(\s*\{\s*"/.test(line) || /^\s*[a-z_]{2,20}\(\{[^)]*\)\s*$/.test(line)) {
+      return { kind: "leaked tool call", detail: line.trim().slice(0, 60), len: 0 };
+    }
+  }
+  return null;
+}
+
 const SHORT_STOP = new Set(("the a an and or but if then so to of in on at for with is are was were be been it its i you he she we they me my your that this not no yes do does did just like get got go going now here there what when why how all any can will would have has had from by as out up down about into over some more than them him her").split(" "));
 
 function repeatedShortToken(text) {
@@ -268,6 +287,12 @@ export default {
       const prev = texts.get(key) ?? "";
       const next = chunk.length > prev.length && chunk.startsWith(prev) ? chunk : prev + chunk;
       texts.set(key, next);
+
+      // Leaked tool-call syntax is never prose: check before the length gate.
+      if (next.length > 40) {
+        const leak = leakedToolCall(next);
+        if (leak) return void fire(sessionID, key, leak);
+      }
 
       if (next.length < CHECK_MIN) return;
       const lastChecked = checked.get(key) ?? 0;
