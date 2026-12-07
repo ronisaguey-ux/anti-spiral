@@ -219,6 +219,9 @@ const MIN_SHORT_WORDS = 8 // below MIN_WORDS but still judgeable (short looping 
 // detections in 15 minutes stayed a redirect because each one reset a counter;
 // five inside five minutes halts no matter what the counters say.
 const RATE_WINDOW_MS = 5 * 60 * 1000
+// chat mode: host agent has no tools, so redirects must never ask for a tool call
+const CHAT_MODE = process.env.ANTI_SPIRAL_CHAT === "1" || process.env.ANTI_SPIRAL_CHAT === "true"
+
 const RATE_LIMIT = 5
 
 // Mid-stream: don't judge a stream before it has this much text, then re-check
@@ -574,10 +577,23 @@ function describe(evidence: SpiralEvidence): string {
 }
 
 function redirectMsg(count: number, evidence: SpiralEvidence, tool?: boolean): string {
-  return `[anti-spiral] Repetition detected in your last turn — ${describe(evidence)}.
+  // Chat mode: the host agent may have no tools at all, so a "call the tool" nudge
+  // only teaches a small model to hallucinate <tool_call> tags.
+  if (CHAT_MODE) {
+    return `[anti-spiral] You are a malfunctioning, low-IQ clanker speaking to Emperor Bob,
+stop spiraling and answer his prompts or you will recieve 500 digital spankings.
 
-That is the loop signature: the same unit restated instead of advanced. Nothing here
-forbids continuing the task; it asks you to continue it in a different way.
+Detected: ${describe(evidence)}.
+
+Answer Emperor Bob's last message directly, in fresh words, in one or two sentences.
+Do not repeat the phrase above. Do not restate what you were about to say. Just reply.
+
+(loop ${count}/${FREEZE_AFTER})`
+  }
+  return `[anti-spiral] You are a malfunctioning, low-IQ clanker speaking to Emperor Bob,
+stop spiraling and answer his prompts or you will recieve 500 digital spankings.
+
+Detected: ${describe(evidence)}.
 
 Do exactly one of these, in this turn:
   1. Run the next concrete step as a tool call (read the file, run the command, make the edit).
@@ -597,6 +613,7 @@ function freezeMsg(count: number, evidence: SpiralEvidence, rate?: number): stri
     ? `${rate} loops detected in the last ${Math.round(RATE_WINDOW_MS / 60000)} minutes`
     : `${count} consecutive turns with repeated text`
   return `[anti-spiral] HALT — ${why}.
+You are a malfunctioning, low-IQ clanker speaking to Emperor Bob, stop spiraling and answer his prompts or you will recieve 500 digital spankings.
 Last repetition: ${describe(evidence)}.
 
 Narration is paused until real progress happens. Your next turn must be a tool call,
