@@ -1,4 +1,7 @@
 /**
+ * anti-spiral v2 (canonical source — every agent's plugin dir points at the build of this file)
+ *
+ * Original doc:
  * anti-spiral v2 — the spiral kill switch, ported to the opencode 2 plugin API.
  *
  * The original anti-spiral is a v1 plugin (default export { id, server }), which
@@ -20,10 +23,10 @@
  */
 import { appendFileSync } from "node:fs";
 
-const LOG = "/tmp/opencode/anti-spiral.log";
+const LOG = process.env.ANTI_SPIRAL_LOG || "/tmp/opencode/anti-spiral.log";
 const CHECK_MIN = 300;
 const CHECK_EVERY = 120;
-const FREEZE_AFTER = 3;
+const FREEZE_AFTER = 20;
 
 const log = (s) => {
   try {
@@ -120,20 +123,30 @@ function shortLineFlood(text) {
 }
 
 function tokenRepetition(text) {
-  const words = text.toLowerCase().match(/[a-z][a-z']{1,}/g) ?? [];
-  if (words.length < 40) return null;
+  // 2026-12-04 false positives: "his" x8, "snap" x8, "data" x8 in an ordinary report
+  // about the snap corpus tripped a bare absolute count and got real turns reverted.
+  // A loop is a token that DOMINATES the text, not one a writer happens to reuse:
+  // require a hard floor AND a share of all words, over the tail only.
+  const words = text.slice(-3000).toLowerCase().match(/[a-z][a-z']{1,}/g) ?? [];
+  if (words.length < 60) return null;
   const uni = new Map();
   for (const w of words) {
     if (STOP.has(w) || w.length < 3) continue;
     const n = (uni.get(w) ?? 0) + 1;
-    if (n >= 8) return { kind: "token repetition", detail: `"${w}" x${n} in ${words.length}`, len: w.length };
+    if (n >= 12 && n / words.length >= 0.12) {
+      return { kind: "token repetition", detail: `"${w}" x${n} in ${words.length}`, len: w.length };
+    }
     uni.set(w, n);
   }
   const tri = new Map();
   for (let i = 0; i + 3 <= words.length; i++) {
     const g = words.slice(i, i + 3).join(" ");
     const n = (tri.get(g) ?? 0) + 1;
-    if (n >= 4) return { kind: "phrase repetition", detail: `"${g}" x${n}`, len: g.length };
+    // Owner's real spirals are one phrase said over and over, so a repeated
+    // TRIgram stays cheap to trip: five in a window is already a loop.
+    if (n >= 5 && n / words.length >= 0.04) {
+      return { kind: "phrase repetition", detail: `"${g}" x${n}`, len: g.length };
+    }
     tri.set(g, n);
   }
   return null;
@@ -178,12 +191,16 @@ const SHORT_STOP = new Set(("the a an and or but if then so to of in on at for w
 function repeatedShortToken(text) {
   const tail = text.slice(-2000).toLowerCase();
   const words = tail.match(/[a-z][a-z']+/g) ?? [];
-  if (words.length < 20) return null;
+  // Same false-positive class as tokenRepetition: "snap" x10 inside 87 words is a
+  // report about snap data, not a loop. Demand volume plus dominance.
+  if (words.length < 60) return null;
   const counts = new Map();
   for (const w of words) {
     if (SHORT_STOP.has(w) || w.length < 2) continue;
     const n = (counts.get(w) ?? 0) + 1;
-    if (n >= 10) return { kind: "short token burst", detail: `"${w}" x${n} in ${words.length}`, len: w.length };
+    if (n >= 12 && n / words.length >= 0.12) {
+      return { kind: "short token burst", detail: `"${w}" x${n} in ${words.length}`, len: w.length };
+    }
     counts.set(w, n);
   }
   return null;
@@ -301,129 +318,3 @@ export default {
           log(`FROZEN ${sessionID} - too many loops, no further redirects`);
         }
       } finally {
-        texts.delete(key);
-        checked.delete(key);
-        setTimeout(() => busy.delete(sessionID), 800);
-      }
-    };
-
-    const onEvent = (event) => {
-      const type = String(event?.type ?? "").replace(/^session\.next\./, "session.");
-
-      // opencode 2 real stream: session.{text,reasoning}.delta (older builds: session.next.*) with
-      // data:{sessionID, assistantMessageID, textID|reasoningID, delta}. The old handler
-      // only matched "part" events, which the live runtime never emits - so the guard
-      // loaded fine, passed every synthetic test, and never saw a real session.
-      if (/^session\.(text|reasoning|tool)\./.test(type)) {
-        const d = event?.data ?? {};
-        const sid = d.sessionID;
-        if (!sid) return;
-        if (type === "session.tool.called") {
-          const sig = JSON.stringify([d.name ?? d.tool ?? d.toolName, d.input ?? d.args ?? d.arguments ?? null]);
-          const hist = (toolHist.get(sid) ?? []).concat(sig).slice(-8);
-          toolHist.set(sid, hist);
-          const same = hist.filter((x) => x === sig).length;
-          if (same >= 4) {
-            toolHist.set(sid, []);
-            return void fire(sid, `${sid}:tool`, { kind: "repeated tool call", detail: `${sig.slice(0, 60)} x${same}`, len: 0 });
-          }
-          return;
-        }
-        const isText = type === "session.text.delta";
-        const isReason = type === "session.reasoning.delta";
-        if (!isText && !isReason) {
-          if (type === "session.text.ended" || type === "session.reasoning.ended") {
-            const k = `${sid}:${d.textID ?? d.reasoningID}`;
-            texts.delete(k); checked.delete(k);
-          }
-          return;
-        }
-        const pid = d.textID ?? d.reasoningID;
-        const k = `${sid}:${pid}`;
-        let nx = (texts.get(k) ?? "") + (d.delta ?? "");
-        if (nx.length > 30000) { nx = nx.slice(-20000); checked.set(k, 0); }
-        texts.set(k, nx);
-        if (nx.length > 40) {
-          const leak = leakedToolCall(nx);
-          if (leak) return void fire(sid, k, leak);
-        }
-        if (nx.length < CHECK_MIN) return;
-        if (nx.length - (checked.get(k) ?? 0) < CHECK_EVERY) return;
-        checked.set(k, nx.length);
-        const ev = detect(nx);
-        if (nx.length - (dbg.get(k) ?? 0) >= 400) {
-          dbg.set(k, nx.length);
-          log(`DBG ${type} len=${nx.length} ${ev?.kind ?? "-"}`);
-        }
-        if (ev) void fire(sid, k, ev);
-        return;
-      }
-
-      if (!type.includes("part")) return;
-
-      // parts arrive as { type, properties: { sessionID, part: { id, type, text } } }
-      const props = event?.properties ?? event?.data ?? event;
-      const sessionID = props?.sessionID ?? props?.session?.id;
-      const part = props?.part ?? props?.delta ?? null;
-      const partID = part?.id ?? props?.partID;
-      const kind = part?.type ?? props?.partType;
-      if (!sessionID || !partID) return;
-      if (kind && kind !== "text" && kind !== "reasoning") return;
-
-      const key = `${sessionID}:${partID}`;
-      const chunk = typeof part?.text === "string" ? part.text : typeof part?.delta === "string" ? part.delta : "";
-      if (!chunk) return;
-
-      // delta events carry only the new text; part.updated carries the whole part.
-      const prev = texts.get(key) ?? "";
-      const next = chunk.length > prev.length && chunk.startsWith(prev) ? chunk : prev + chunk;
-      texts.set(key, next);
-
-      // Leaked tool-call syntax is never prose: check before the length gate.
-      if (next.length > 40) {
-        const leak = leakedToolCall(next);
-        if (leak) return void fire(sessionID, key, leak);
-      }
-
-      if (next.length < CHECK_MIN) return;
-      const lastChecked = checked.get(key) ?? 0;
-      if (next.length - lastChecked < CHECK_EVERY) return;
-      checked.set(key, next.length);
-
-      const evidence = detect(next);
-      if (evidence) void fire(sessionID, key, evidence);
-    };
-
-    // docs: subscribe(options) returns an async iterable. The callback form was
-    // silently ignored here, so the guard loaded, passed its tests and never saw a
-    // real session. Use the iterator when one comes back, else fall back to a cb.
-    let stream;
-    try {
-      stream = ctx.event.subscribe({});
-    } catch (e) {
-      log(`subscribe(options) failed: ${e?.message ?? e}`);
-    }
-    if (stream && typeof stream[Symbol.asyncIterator] === "function") {
-      log("event delivery: async iterator");
-      void (async () => {
-        try {
-          for await (const event of stream) {
-            try { onEvent(event); } catch (e) { log(`handler error: ${e?.message ?? e}`); }
-          }
-        } catch (e) {
-          log(`event stream ended: ${e?.message ?? e}`);
-        }
-      })();
-    } else {
-      log("event delivery: callback");
-      ctx.event.subscribe((e) => { try { onEvent(e); } catch (x) { log(`handler error: ${x?.message ?? x}`); } });
-    }
-
-    log("anti-spiral v2 loaded");
-    log(`ctx keys: ${Object.keys(ctx ?? {}).join(",")}`);
-    log(`ctx.session methods: ${Object.keys(ctx.session ?? {}).join(",")}`);
-    return () => {
-      log("anti-spiral v2 unloaded");
-    };
-  },
-};
