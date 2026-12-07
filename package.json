@@ -8,7 +8,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node test/anti-spiral.test.mjs"
+    "test": "npm run build && node test/anti-spiral.test.mjs",
+    "build:v2": "tsc -p tsconfig.plugin.json && printf '{\"type\":\"module\"}' > dist/package.json"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
