@@ -1,5 +1,10 @@
 # anti-spiral
 
+> Companion pieces: **token-condom** (compresses shell output before it enters context) and
+> the **batching rules** in `shared/BATCH-RULES.md` (5 independent calls per message, no
+> polling). This plugin handles the other half of a wasted turn — a model that repeats
+> itself instead of acting.
+
 An opencode plugin that catches **genuine reasoning loops** — the same sentence, phrase
 or line restated over and over instead of advanced — and stops them. A loop caught while
 it is still streaming is cut off; a loop found in a finished turn gets a redirect with the
