@@ -6,13 +6,14 @@ it is still streaming is cut off; a loop found in a finished turn gets a redirec
 evidence. Ordinary technical writing, code, logs and tables are left alone.
 
 ```
-~/.config/opencode/plugins/anti-spiral.js    (thin shim)
+~/.config/opencode/plugins/anti-spiral-v2/index.js   (the V2 build, what every agent loads)
+~/.config/opencode/plugins/anti-spiral.js            (V1 shim, legacy)
 ~/.config/opencode/plugins/dist/anti-spiral.js
 ```
 
-The plugin is written in TypeScript (`src/anti-spiral.ts`) and compiled to `dist/`. The
-root `anti-spiral.js` is a shim that re-exports the build, so the path an install uses
-does not change.
+Both are written in TypeScript and compiled to `dist/`. The V2 port (`src/plugin-v2.ts` ->
+`dist/plugin-v2.mjs`) is the one running on this machine; the V1 plugin (`src/anti-spiral.ts`)
+is kept because its detector and test suite remain the reference.
 
 ## What a loop looks like
 
@@ -150,6 +151,19 @@ noise.
 
 ## Install
 
+**V2 (every agent on this box):**
+
+```bash
+npm run build:v2                                   # src/plugin-v2.ts -> dist/plugin-v2.mjs
+cp dist/plugin-v2.mjs ~/.config/opencode/plugins/anti-spiral-v2/index.js
+```
+
+The plugin is loaded when an agent's server starts, so a running pane picks up a new build only
+after its TUI child respawns. Confirm on the next turn: `/tmp/opencode/anti-spiral.log` gains
+`event delivery:` lines and no `handler error:`.
+
+**V1 (legacy, unused):**
+
 ```bash
 npm install
 npm run build
@@ -262,33 +276,43 @@ exist next to it).
 loaded by anything — do not install it, and it was left in JavaScript on purpose (it is a
 frozen historical artefact, not source).
 
-## plugins/anti-spiral-v2/ — the OpenCode V2 port
+## plugins/anti-spiral-v2/ — the OpenCode V2 port (what actually runs)
 
-OpenCode V2 rejects a V1 plugin (`{ id, server }`). `plugins/anti-spiral-v2/index.js` is the
-V2 port in use on this machine: same detector family, plus what the 2026-12-04 escapes taught.
+OpenCode V2 rejects a V1 plugin (`{ id, server }`). The V2 port is the one loaded by every
+agent on this box, from `~/.config/opencode/plugins/anti-spiral-v2/index.js`. That file is a
+**copy of `dist/plugin-v2.mjs`** — the canonical source is `src/plugin-v2.ts`, built with
+`npm run build:v2`. Never hand-edit the installed copy or `dist/`. The copy committed under
+`plugins/anti-spiral-v2/` in this repo is historical; the build in `dist/` is newer.
 
 - **Whole-text checks.** The first escape was hundreds of 3-5 character lines ("Emit.",
   "Now.") that every earlier check skipped: the repeated-line floor was 6 characters and the
   only token check looked at a 500-character tail. Detection now runs over the whole part —
   short-line flood (60% of 20+ lines under 40 characters with <45% unique), stopword-filtered
   token repetition at 8 occurrences, whole-text low diversity.
-- **It deletes, it does not pause.** On a hit: `interrupt({ resume: false })`, then the
-  spiralling assistant message is removed with `revert.stage` + `revert.commit` (`files:false`,
-  so no worktree change is undone), then a redirect is sent with `resume: true`. Without
-  `resume: true` the session went idle instead of continuing — the "fully paused" symptom.
+- **Revert only on strong evidence.** Deleting an assistant message is destructive, so
+  `STRONG = {repeated block, repeated line, short-line flood, leaked tool call, repeated tool
+  call}` are the only kinds that call `dropSpiraled()`. Weak signals (tail dominance, token or
+  phrase repetition, low diversity) interrupt and redirect but leave the message intact —
+  on 2026-12-08 the old code reverted five legitimate answers.
+- **Shape-normalised shared state.** The host loads the plugin several times; state lives on
+  `globalThis.__antiSpiralV2` and every field is `??=`-filled. An older build left a bag
+  without `dbg`, and every event then died on `dbg.get`: 36,725 handler errors in a day while
+  protection was fully off. Errors are now logged once per distinct message per minute.
+- **Self-limiting log.** `log()` rotates `/tmp/opencode/anti-spiral.log` to `.1` at 4 MB, so a
+  debug storm can never grow it into the multi-megabyte mess again.
 
-`node plugins/anti-spiral-v2/test.mjs` drives three shapes (tiny-line flood, one word
-hammered past 500 characters, ordinary prose) and asserts the first two interrupt and the
-third stays silent.
+Verified shapes (`v2/test-*` and the suite): tiny-line flood and one word hammered past 500
+characters interrupt; ordinary prose, code and logs stay silent.
 
 ## Source layout
 
 ```
-src/anti-spiral.ts              the plugin (TypeScript, strict)
-src/test/anti-spiral.test.ts    the test harness
+src/anti-spiral.ts              V1 plugin (TypeScript, strict) — legacy
+src/plugin-v2.ts                V2 plugin (the canonical source that runs on this box)
+src/test/anti-spiral.test.ts    the V1 test harness
 anti-spiral.js                  shim -> dist/anti-spiral.js
 test/anti-spiral.test.mjs       shim -> dist/test/anti-spiral.test.js
-dist/                           build output (npm run build)
+dist/                           build output (npm run build / build:v2)
 ```
 
 `npm run typecheck` runs `tsc --noEmit`. The build is `tsc -p tsconfig.json` (CommonJS,

@@ -21,17 +21,36 @@
  * On a hit: interrupt, then inject the redirect (chat mode - this agent has no
  * tools, so the nudge asks for an answer, never a tool call).
  */
-import { appendFileSync } from "node:fs";
+import { appendFileSync, renameSync, statSync } from "node:fs";
 
 const LOG = process.env.ANTI_SPIRAL_LOG || "/tmp/opencode/anti-spiral.log";
 const CHECK_MIN = 300;
 const CHECK_EVERY = 120;
 const FREEZE_AFTER = 20;
 
+const LOG_MAX = 4 * 1024 * 1024;
+let logged = 0;
 const log = (s) => {
   try {
+    // Five plugin instances share this file (one per host load); rotate so a debug
+    // line storm cannot grow it into the multi-megabyte mess it was on 2026-12-08.
+    if (++logged % 200 === 0) {
+      const st = statSync(LOG, { throwIfNoEntry: false });
+      if (st && st.size > LOG_MAX) renameSync(LOG, LOG + ".1");
+    }
     appendFileSync(LOG, `${new Date().toISOString()} ${s}\n`);
   } catch {}
+};
+
+// One exception per event can write thousands of identical lines (36,725 of them on
+// 2026-12-08 from a single missing map). Log each distinct message once a minute.
+const errSeen = new Map();
+const logErr = (e) => {
+  const msg = String(e?.message ?? e).slice(0, 200);
+  const now = Date.now();
+  if (now - (errSeen.get(msg) ?? 0) < 60000) return;
+  errSeen.set(msg, now);
+  log(`handler error: ${msg}`);
 };
 
 // Chat mode for a toolless model: the redirect must never ask for a tool call,
@@ -226,10 +245,17 @@ export default {
     const checked = new Map(); // same key -> last length checked
     // Shared on globalThis: the host loads this plugin twice (and again on every hot
     // reload), and per-instance state meant both instances fired on one spiral.
-    const G = (globalThis.__antiSpiralV2 ??= { loops: new Map(), busy: new Set(), lastFire: new Map() });
+    const G = (globalThis.__antiSpiralV2 ??= {});
+    // ??= fills a missing OBJECT, not missing FIELDS. An older build left a bag without
+    // `dbg`, and every event then died on `dbg.get`: 36,725 handler errors on 2026-12-08
+    // while protection was fully off. Normalise the shape instead of assuming it.
+    G.loops ??= new Map();
+    G.busy ??= new Set();
+    G.lastFire ??= new Map();
+    G.dbg ??= new Map();
     const loops = G.loops; // sessionID -> count
     const busy = G.busy; // sessionIDs mid-interrupt
-    const dbg = new Map(); // partID -> last logged length
+    const dbg = G.dbg; // partID -> last logged length, shared so five loads log once
     const seenTypes = new Set();
     const toolHist = new Map(); // sessionID -> recent tool-call signatures
 
@@ -289,6 +315,11 @@ export default {
       }
     };
 
+    // Reverting deletes a real assistant message, so only unambiguous loops earn it.
+    // Weak signals (tail dominance, token/phrase repetition, low diversity) interrupt
+    // and redirect: on 2026-12-08 they reverted five legitimate answers.
+    const STRONG = new Set(["repeated block", "repeated line", "short-line flood", "leaked tool call", "repeated tool call"]);
+
     const fire = async (sessionID, key, evidence) => {
       if (busy.has(sessionID)) return;
       // A hit right after another is the same spiral still draining its stream.
@@ -308,7 +339,11 @@ export default {
         // let the stream settle before touching history
         await new Promise((r) => setTimeout(r, 400));
         if (count <= FREEZE_AFTER) {
-          await dropSpiraled(sessionID);
+          // Reverting deletes a real assistant message, so only unambiguous loops earn it.
+          // Weak signals (tail dominance, token/phrase repetition, low diversity) interrupt
+          // and redirect: on 2026-12-08 they reverted five legitimate answers.
+          if (STRONG.has(evidence.kind)) await dropSpiraled(sessionID);
+          else log(`redirect only (weak signal ${evidence.kind}) - not reverting`);
           // resume:true is what actually restarts the turn - without it the session
           // stayed idle (the "fully paused" symptom in the 2026-12-04 test).
           await ctx.session
@@ -425,7 +460,7 @@ export default {
       void (async () => {
         try {
           for await (const event of stream) {
-            try { onEvent(event); } catch (e) { log(`handler error: ${e?.message ?? e}`); }
+            try { onEvent(event); } catch (e) { logErr(e); }
           }
         } catch (e) {
           log(`event stream ended: ${e?.message ?? e}`);
@@ -433,7 +468,7 @@ export default {
       })();
     } else {
       log("event delivery: callback");
-      ctx.event.subscribe((e) => { try { onEvent(e); } catch (x) { log(`handler error: ${x?.message ?? x}`); } });
+      ctx.event.subscribe((e) => { try { onEvent(e); } catch (x) { logErr(x); } });
     }
 
     log("anti-spiral v2 loaded");
