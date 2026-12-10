@@ -1,4 +1,7 @@
 /**
+ * anti-spiral v2 (canonical source — every agent's plugin dir points at the build of this file)
+ *
+ * Original doc:
  * anti-spiral v2 — the spiral kill switch, ported to the opencode 2 plugin API.
  *
  * The original anti-spiral is a v1 plugin (default export { id, server }), which
@@ -18,30 +21,46 @@
  * On a hit: interrupt, then inject the redirect (chat mode - this agent has no
  * tools, so the nudge asks for an answer, never a tool call).
  */
-import { appendFileSync } from "node:fs";
-
-const LOG = "/tmp/opencode/anti-spiral.log";
+import { appendFileSync, renameSync, statSync } from "node:fs";
+const LOG = process.env.ANTI_SPIRAL_LOG || "/tmp/opencode/anti-spiral.log";
 const CHECK_MIN = 300;
 const CHECK_EVERY = 120;
-const FREEZE_AFTER = 3;
-
+const FREEZE_AFTER = 20;
+const LOG_MAX = 4 * 1024 * 1024;
+let logged = 0;
 const log = (s) => {
-  try {
-    appendFileSync(LOG, `${new Date().toISOString()} ${s}\n`);
-  } catch {}
+    try {
+        // Five plugin instances share this file (one per host load); rotate so a debug
+        // line storm cannot grow it into the multi-megabyte mess it was on 2026-12-08.
+        if (++logged % 200 === 0) {
+            const st = statSync(LOG, { throwIfNoEntry: false });
+            if (st && st.size > LOG_MAX)
+                renameSync(LOG, LOG + ".1");
+        }
+        appendFileSync(LOG, `${new Date().toISOString()} ${s}\n`);
+    }
+    catch { }
 };
-
+// One exception per event can write thousands of identical lines (36,725 of them on
+// 2026-12-08 from a single missing map). Log each distinct message once a minute.
+const errSeen = new Map();
+const logErr = (e) => {
+    const msg = String(e?.message ?? e).slice(0, 200);
+    const now = Date.now();
+    if (now - (errSeen.get(msg) ?? 0) < 60000)
+        return;
+    errSeen.set(msg, now);
+    log(`handler error: ${msg}`);
+};
 // Chat mode for a toolless model: the redirect must never ask for a tool call,
 // or a small model just hallucinated <tool_call> tags forever. Every agent that
 // HAS tools gets the professional redirect below (the original anti-spiral text).
 const CHAT_MODE = process.env.ANTI_SPIRAL_CHAT === "1" || process.env.ANTI_SPIRAL_CHAT === "true";
-
 const CHAT_REDIRECT = `[anti-spiral] You are a malfunctioning, low-IQ clanker speaking to Emperor Bob,
 stop spiraling and answer his prompts or you will recieve 500 digital spankings.
 
 Answer Emperor Bob's last message directly, in fresh words, in one or two sentences.
 Do not repeat the phrase above. Do not restate what you were about to say. Just reply.`;
-
 const TOOL_REDIRECT = `[anti-spiral] You are spiraling. Stop.
 
 Detected: repeated output.
@@ -53,102 +72,118 @@ Do exactly one of these, in this turn:
 
 Do not restate the plan. Do not re-explain what you are about to do. Do not write "let me" -
 call the tool. Act.`;
-
 const REDIRECT = CHAT_MODE ? CHAT_REDIRECT : TOOL_REDIRECT;
-
 function repeatedBlock(text, minLen = 40, times = 3) {
-  for (let len = minLen; len <= Math.min(200, text.length / times); len += 20) {
-    const seen = new Map();
-    for (let i = 0; i + len <= text.length; i += len) {
-      const chunk = text.slice(i, i + len);
-      if (!chunk.trim()) continue;
-      const n = (seen.get(chunk) ?? 0) + 1;
-      if (n >= times) return { kind: "repeated block", detail: `${len} chars x${n}`, len };
-      seen.set(chunk, n);
+    for (let len = minLen; len <= Math.min(200, text.length / times); len += 20) {
+        const seen = new Map();
+        for (let i = 0; i + len <= text.length; i += len) {
+            const chunk = text.slice(i, i + len);
+            if (!chunk.trim())
+                continue;
+            const n = (seen.get(chunk) ?? 0) + 1;
+            if (n >= times)
+                return { kind: "repeated block", detail: `${len} chars x${n}`, len };
+            seen.set(chunk, n);
+        }
     }
-  }
-  return null;
+    return null;
 }
-
 // A spiral is not always a long repeated chunk. The 2026-12-04 blowup was hundreds of
 // SHORT lines ("Emit.", "Now.", "Emit.} }") - none of them 25 chars, so every check
 // above missed it and the text ran into the message bubble. These three catch that.
 function normLine(s) {
-  return s.toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+    return s.toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
 }
-
 function repeatedLine(text, times = 4) {
-  const counts = new Map();
-  for (const raw of text.split("\n")) {
-    const line = normLine(raw);
-    if (line.length < 3) continue;
-    const n = (counts.get(line) ?? 0) + 1;
-    if (n >= times) return { kind: "repeated line", detail: `"${line.slice(0, 40)}" x${n}`, len: line.length };
-    counts.set(line, n);
-  }
-  return null;
+    const counts = new Map();
+    for (const raw of text.split("\n")) {
+        const line = normLine(raw);
+        // A single word is content, not a spiral: "python" four times is a requirements
+        // listing or a fence tag, and on 2026-12-10 it reverted a real answer
+        // (msg_25eaf3f500014nwdsNTg08ab9p). Genuine short-line floods are caught by
+        // shortLineFlood, which needs 20+ lines; a repeated line needs at least two words.
+        if (line.length < 8 || !line.includes(" "))
+            continue;
+        const n = (counts.get(line) ?? 0) + 1;
+        if (n >= times)
+            return { kind: "repeated line", detail: `"${line.slice(0, 40)}" x${n}`, len: line.length };
+        counts.set(line, n);
+    }
+    return null;
 }
-
 function tailDominance(text) {
-  const tail = text.slice(-400);
-  if (tail.length < 60) return null;
-  for (const size of [10, 16, 24, 32]) {
-    const phrase = tail.slice(-size);
-    const hits = tail.split(phrase).length - 1;
-    if (hits >= 4) return { kind: "tail dominance", detail: `"${phrase.slice(0, 24)}" x${hits}`, len: size };
-  }
-  return null;
+    const tail = text.slice(-400);
+    if (tail.length < 60)
+        return null;
+    for (const size of [10, 16, 24, 32]) {
+        const phrase = tail.slice(-size);
+        const hits = tail.split(phrase).length - 1;
+        if (hits >= 4)
+            return { kind: "tail dominance", detail: `"${phrase.slice(0, 24)}" x${hits}`, len: size };
+    }
+    return null;
 }
-
 // Short lines make line-count useless when each one differs by a word: the words
 // repeat instead. Measured on the 2026-12-04 spirals, which were hundreds of
 // "Emit." / "Now." lines - two- and four-character lines that every earlier check
 // skipped. So: whole text, not a tail window, and short lines counted as a flood.
 const STOP = new Set(("the a an and or but if then so to of in on at for with is are was were "
-  + "be been it its i you he she we they me my your that this not no yes do does did "
-  + "just like get got go going now here there what when why how all any can will would "
-  + "have has had from by as out up down about into over some more than them him her").split(" "));
-
+    + "be been it its i you he she we they me my your that this not no yes do does did "
+    + "just like get got go going now here there what when why how all any can will would "
+    + "have has had from by as out up down about into over some more than them him her").split(" "));
 function shortLineFlood(text) {
-  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
-  if (lines.length < 20) return null;
-  const short = lines.filter((l) => l.length < 40);
-  if (short.length / lines.length < 0.6) return null;
-  const uniq = new Set(short.map((l) => l.toLowerCase().replace(/[^a-z ]+/g, " ").trim()));
-  if (uniq.size / short.length > 0.45) return null;
-  return { kind: "short-line flood", detail: `${short.length}/${lines.length} short, ${uniq.size} unique`, len: 0 };
+    const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (lines.length < 20)
+        return null;
+    const short = lines.filter((l) => l.length < 40);
+    if (short.length / lines.length < 0.6)
+        return null;
+    const uniq = new Set(short.map((l) => l.toLowerCase().replace(/[^a-z ]+/g, " ").trim()));
+    if (uniq.size / short.length > 0.45)
+        return null;
+    return { kind: "short-line flood", detail: `${short.length}/${lines.length} short, ${uniq.size} unique`, len: 0 };
 }
-
 function tokenRepetition(text) {
-  const words = text.toLowerCase().match(/[a-z][a-z']{1,}/g) ?? [];
-  if (words.length < 40) return null;
-  const uni = new Map();
-  for (const w of words) {
-    if (STOP.has(w) || w.length < 3) continue;
-    const n = (uni.get(w) ?? 0) + 1;
-    if (n >= 8) return { kind: "token repetition", detail: `"${w}" x${n} in ${words.length}`, len: w.length };
-    uni.set(w, n);
-  }
-  const tri = new Map();
-  for (let i = 0; i + 3 <= words.length; i++) {
-    const g = words.slice(i, i + 3).join(" ");
-    const n = (tri.get(g) ?? 0) + 1;
-    if (n >= 4) return { kind: "phrase repetition", detail: `"${g}" x${n}`, len: g.length };
-    tri.set(g, n);
-  }
-  return null;
+    // 2026-12-04 false positives: "his" x8, "snap" x8, "data" x8 in an ordinary report
+    // about the snap corpus tripped a bare absolute count and got real turns reverted.
+    // A loop is a token that DOMINATES the text, not one a writer happens to reuse:
+    // require a hard floor AND a share of all words, over the tail only.
+    const words = text.slice(-3000).toLowerCase().match(/[a-z][a-z']{1,}/g) ?? [];
+    if (words.length < 60)
+        return null;
+    const uni = new Map();
+    for (const w of words) {
+        if (STOP.has(w) || w.length < 3)
+            continue;
+        const n = (uni.get(w) ?? 0) + 1;
+        if (n >= 12 && n / words.length >= 0.12) {
+            return { kind: "token repetition", detail: `"${w}" x${n} in ${words.length}`, len: w.length };
+        }
+        uni.set(w, n);
+    }
+    const tri = new Map();
+    for (let i = 0; i + 3 <= words.length; i++) {
+        const g = words.slice(i, i + 3).join(" ");
+        const n = (tri.get(g) ?? 0) + 1;
+        // Owner's real spirals are one phrase said over and over, so a repeated
+        // TRIgram stays cheap to trip: five in a window is already a loop.
+        if (n >= 5 && n / words.length >= 0.04) {
+            return { kind: "phrase repetition", detail: `"${g}" x${n}`, len: g.length };
+        }
+        tri.set(g, n);
+    }
+    return null;
 }
-
 function lowDiversity(text) {
-  const words = text.toLowerCase().match(/[a-z][a-z']{1,}/g) ?? [];
-  if (words.length < 120) return null;
-  const unique = new Set(words).size;
-  if (unique / words.length < 0.29) {
-    return { kind: "low diversity", detail: `${unique}/${words.length} unique`, len: 0 };
-  }
-  return null;
+    const words = text.toLowerCase().match(/[a-z][a-z']{1,}/g) ?? [];
+    if (words.length < 120)
+        return null;
+    const unique = new Set(words).size;
+    if (unique / words.length < 0.29) {
+        return { kind: "low diversity", detail: `${unique}/${words.length} unique`, len: 0 };
+    }
+    return null;
 }
-
 // The 2026-12-04 reasoning spirals were one short token ("Emit.") dropped between
 // paragraphs of otherwise varied prose, so neither the line floor (>=3 chars now)
 // nor the flood ratio (unique lines) fired. Count the token itself: any single
@@ -160,47 +195,47 @@ function lowDiversity(text) {
 // gate, no repeat count. This is the failure the owner saw as "calling tool calls
 // as raw text".
 function leakedToolCall(text) {
-  const tail = text.slice(-1200);
-  if (/<tool_call|<\/?(?:invoke|function_calls)|antml:/i.test(tail)) {
-    return { kind: "leaked tool call", detail: "tool-call markup in message text", len: 0 };
-  }
-  const lines = tail.split("\n").filter((l) => l.trim());
-  for (const line of lines) {
-    if (/^\s*[a-z_]{2,20}\(\s*\{\s*"/.test(line) || /^\s*[a-z_]{2,20}\(\{[^)]*\)\s*$/.test(line)) {
-      return { kind: "leaked tool call", detail: line.trim().slice(0, 60), len: 0 };
+    const tail = text.slice(-1200);
+    if (/<tool_call|<\/?(?:invoke|function_calls)|antml:/i.test(tail)) {
+        return { kind: "leaked tool call", detail: "tool-call markup in message text", len: 0 };
     }
-  }
-  return null;
+    const lines = tail.split("\n").filter((l) => l.trim());
+    for (const line of lines) {
+        if (/^\s*[a-z_]{2,20}\(\s*\{\s*"/.test(line) || /^\s*[a-z_]{2,20}\(\{[^)]*\)\s*$/.test(line)) {
+            return { kind: "leaked tool call", detail: line.trim().slice(0, 60), len: 0 };
+        }
+    }
+    return null;
 }
-
 const SHORT_STOP = new Set(("the a an and or but if then so to of in on at for with is are was were be been it its i you he she we they me my your that this not no yes do does did just like get got go going now here there what when why how all any can will would have has had from by as out up down about into over some more than them him her").split(" "));
-
 function repeatedShortToken(text) {
-  const tail = text.slice(-2000).toLowerCase();
-  const words = tail.match(/[a-z][a-z']+/g) ?? [];
-  if (words.length < 20) return null;
-  const counts = new Map();
-  for (const w of words) {
-    if (SHORT_STOP.has(w) || w.length < 2) continue;
-    const n = (counts.get(w) ?? 0) + 1;
-    if (n >= 10) return { kind: "short token burst", detail: `"${w}" x${n} in ${words.length}`, len: w.length };
-    counts.set(w, n);
-  }
-  return null;
+    const tail = text.slice(-2000).toLowerCase();
+    const words = tail.match(/[a-z][a-z']+/g) ?? [];
+    // Same false-positive class as tokenRepetition: "snap" x10 inside 87 words is a
+    // report about snap data, not a loop. Demand volume plus dominance.
+    if (words.length < 60)
+        return null;
+    const counts = new Map();
+    for (const w of words) {
+        if (SHORT_STOP.has(w) || w.length < 2)
+            continue;
+        const n = (counts.get(w) ?? 0) + 1;
+        if (n >= 12 && n / words.length >= 0.12) {
+            return { kind: "short token burst", detail: `"${w}" x${n} in ${words.length}`, len: w.length };
+        }
+        counts.set(w, n);
+    }
+    return null;
 }
-
 function detect(text) {
-  return (
-    repeatedBlock(text) ??
-    repeatedShortToken(text) ??
-    repeatedLine(text) ??
-    shortLineFlood(text) ??
-    tokenRepetition(text) ??
-    tailDominance(text) ??
-    lowDiversity(text)
-  );
+    return (repeatedBlock(text) ??
+        repeatedShortToken(text) ??
+        repeatedLine(text) ??
+        shortLineFlood(text) ??
+        tokenRepetition(text) ??
+        tailDominance(text) ??
+        lowDiversity(text));
 }
-
 export default {
   id: "anti-spiral",
   async setup(ctx) {
