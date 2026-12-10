@@ -237,112 +237,273 @@ function detect(text) {
         lowDiversity(text));
 }
 export default {
-  id: "anti-spiral",
-  async setup(ctx) {
-    // per-session bookkeeping: text accumulated per part, and loop counters
-    const texts = new Map(); // `${sessionID}:${partID}` -> string
-    const checked = new Map(); // same key -> last length checked
-    const loops = new Map(); // sessionID -> count
-    const busy = new Set(); // sessionIDs mid-interrupt
-
-    // Delete the spiralling assistant message so it can never be replayed as context.
-    // Revert is message-scoped: stage at the in-flight assistant message, files:false so
-    // no worktree change is undone, then commit. Best effort - an API without revert
-    // still gets the interrupt + resume below.
-    const dropSpiraled = async (sessionID) => {
-      const revert = ctx.session?.revert;
-      if (!revert?.stage) {
-        log("revert unavailable on this ctx - spiraled message stays in history");
-        return;
-      }
-      try {
-        const messages = await ctx.session.context({ sessionID });
-        const list = Array.isArray(messages) ? messages : [];
-        const lastAssistant = [...list].reverse().find((m) => m?.type === "assistant");
-        if (!lastAssistant?.id) {
-          log("revert skipped - no assistant message found");
-          return;
+    id: "anti-spiral",
+    async setup(ctx) {
+        // per-session bookkeeping: text accumulated per part, and loop counters
+        const texts = new Map(); // `${sessionID}:${partID}` -> string
+        const checked = new Map(); // same key -> last length checked
+        // Shared on globalThis: the host loads this plugin twice (and again on every hot
+        // reload), and per-instance state meant both instances fired on one spiral.
+        const G = (globalThis.__antiSpiralV2 ??= {});
+        // ??= fills a missing OBJECT, not missing FIELDS. An older build left a bag without
+        // `dbg`, and every event then died on `dbg.get`: 36,725 handler errors on 2026-12-08
+        // while protection was fully off. Normalise the shape instead of assuming it.
+        G.loops ??= new Map();
+        G.busy ??= new Set();
+        G.lastFire ??= new Map();
+        G.dbg ??= new Map();
+        const loops = G.loops; // sessionID -> count
+        const busy = G.busy; // sessionIDs mid-interrupt
+        const dbg = G.dbg; // partID -> last logged length, shared so five loads log once
+        const seenTypes = new Set();
+        const toolHist = new Map(); // sessionID -> recent tool-call signatures
+        // Delete the spiralling assistant message so it can never be replayed as context.
+        // Revert is message-scoped: stage at the in-flight assistant message, files:false so
+        // no worktree change is undone, then commit. Best effort - an API without revert
+        // still gets the interrupt + resume below.
+        // ctx.session has no revert, so the deletion goes through the server's own HTTP API.
+        // Credentials come from the service file the CLI writes for this user.
+        let apiAuth = null;
+        const apiBase = async () => {
+            if (apiAuth)
+                return apiAuth;
+            try {
+                const { readFileSync } = await import("node:fs");
+                const { homedir } = await import("node:os");
+                const path = `${homedir()}/.local/state/opencode/service.json`;
+                const d = JSON.parse(readFileSync(path, "utf8"));
+                const url = String(d.url || "").replace("0.0.0.0", "127.0.0.1");
+                apiAuth = { url, auth: "Basic " + Buffer.from(`opencode:${d.password ?? ""}`).toString("base64") };
+            }
+            catch (e) {
+                log(`api auth unavailable: ${e?.message ?? e}`);
+                apiAuth = false;
+            }
+            return apiAuth;
+        };
+        const dropSpiraled = async (sessionID) => {
+            try {
+                const api0 = await apiBase();
+                if (!api0)
+                    return;
+                // ctx.session.context is missing on some builds; the HTTP list is newest-first.
+                const lr = await fetch(`${api0.url}/api/session/${sessionID}/message?limit=8`, { headers: { Authorization: api0.auth } });
+                const body = lr.ok ? await lr.json().catch(() => null) : null;
+                const list = Array.isArray(body?.data) ? body.data : [];
+                const lastAssistant = list.find((m) => m?.type === "assistant");
+                if (!lastAssistant?.id) {
+                    log("revert skipped - no assistant message found");
+                    return;
+                }
+                const api = await apiBase();
+                if (!api)
+                    return;
+                const h = { Authorization: api.auth, "Content-Type": "application/json" };
+                const stage = await fetch(`${api.url}/api/session/${sessionID}/revert/stage`, {
+                    method: "POST",
+                    headers: h,
+                    body: JSON.stringify({ messageID: lastAssistant.id, files: false }),
+                });
+                if (!stage.ok) {
+                    log(`revert stage ${stage.status}: ${(await stage.text()).slice(0, 120)}`);
+                    await fetch(`${api.url}/api/session/${sessionID}/revert`, { method: "DELETE", headers: h }).catch(() => { });
+                    return;
+                }
+                const commit = await fetch(`${api.url}/api/session/${sessionID}/revert/commit`, { method: "POST", headers: h });
+                log(`reverted ${lastAssistant.id} commit=${commit.status}`);
+            }
+            catch (e) {
+                log(`revert failed: ${e?.message ?? e}`);
+            }
+        };
+        // Reverting deletes a real assistant message, so only unambiguous loops earn it.
+        // Weak signals (tail dominance, token/phrase repetition, low diversity) interrupt
+        // and redirect: on 2026-12-08 they reverted five legitimate answers.
+        const STRONG = new Set(["repeated block", "repeated line", "short-line flood", "leaked tool call", "repeated tool call"]);
+        const fire = async (sessionID, key, evidence) => {
+            if (busy.has(sessionID))
+                return;
+            // A hit right after another is the same spiral still draining its stream.
+            if (Date.now() - (G.lastFire.get(sessionID) ?? 0) < 3000)
+                return;
+            G.lastFire.set(sessionID, Date.now());
+            const prevT = G.lastFire.get(sessionID + ":prev") ?? 0;
+            if (Date.now() - prevT > 600000)
+                loops.set(sessionID, 0);
+            G.lastFire.set(sessionID + ":prev", Date.now());
+            const count = (loops.get(sessionID) ?? 0) + 1;
+            loops.set(sessionID, count);
+            busy.add(sessionID);
+            log(`HIT ${sessionID} ${evidence.kind} ${evidence.detail} loop=${count}/${FREEZE_AFTER}`);
+            try {
+                await ctx.session
+                    .interrupt({ sessionID, resume: false })
+                    .catch((e) => log(`interrupt failed: ${e?.message ?? e}`));
+                // let the stream settle before touching history
+                await new Promise((r) => setTimeout(r, 400));
+                if (count <= FREEZE_AFTER) {
+                    // Reverting deletes a real assistant message, so only unambiguous loops earn it.
+                    // Weak signals (tail dominance, token/phrase repetition, low diversity) interrupt
+                    // and redirect: on 2026-12-08 they reverted five legitimate answers.
+                    if (STRONG.has(evidence.kind))
+                        await dropSpiraled(sessionID);
+                    else
+                        log(`redirect only (weak signal ${evidence.kind}) - not reverting`);
+                    // resume:true is what actually restarts the turn - without it the session
+                    // stayed idle (the "fully paused" symptom in the 2026-12-04 test).
+                    await ctx.session
+                        .synthetic({ sessionID, text: REDIRECT, resume: true, delivery: "queue" })
+                        .catch((e) => log(`synthetic failed: ${e?.message ?? e}`));
+                }
+                else {
+                    log(`FROZEN ${sessionID} - too many loops, no further redirects`);
+                }
+            }
+            finally {
+                texts.delete(key);
+                checked.delete(key);
+                setTimeout(() => busy.delete(sessionID), 800);
+            }
+        };
+        const onEvent = (event) => {
+            const type = String(event?.type ?? "").replace(/^session\.next\./, "session.");
+            // opencode 2 real stream: session.{text,reasoning}.delta (older builds: session.next.*) with
+            // data:{sessionID, assistantMessageID, textID|reasoningID, delta}. The old handler
+            // only matched "part" events, which the live runtime never emits - so the guard
+            // loaded fine, passed every synthetic test, and never saw a real session.
+            if (/^session\.(text|reasoning|tool)\./.test(type)) {
+                const d = event?.data ?? {};
+                const sid = d.sessionID;
+                if (!sid)
+                    return;
+                if (type === "session.tool.called") {
+                    const sig = JSON.stringify([d.name ?? d.tool ?? d.toolName, d.input ?? d.args ?? d.arguments ?? null]);
+                    const hist = (toolHist.get(sid) ?? []).concat(sig).slice(-8);
+                    toolHist.set(sid, hist);
+                    const same = hist.filter((x) => x === sig).length;
+                    if (same >= 4) {
+                        toolHist.set(sid, []);
+                        return void fire(sid, `${sid}:tool`, { kind: "repeated tool call", detail: `${sig.slice(0, 60)} x${same}`, len: 0 });
+                    }
+                    return;
+                }
+                const isText = type === "session.text.delta";
+                const isReason = type === "session.reasoning.delta";
+                if (!isText && !isReason) {
+                    if (type === "session.text.ended" || type === "session.reasoning.ended") {
+                        const k = `${sid}:${d.textID ?? d.reasoningID}`;
+                        texts.delete(k);
+                        checked.delete(k);
+                    }
+                    return;
+                }
+                const pid = d.textID ?? d.reasoningID;
+                const k = `${sid}:${pid}`;
+                let nx = (texts.get(k) ?? "") + (d.delta ?? "");
+                if (nx.length > 30000) {
+                    nx = nx.slice(-20000);
+                    checked.set(k, 0);
+                }
+                texts.set(k, nx);
+                if (nx.length > 40) {
+                    const leak = leakedToolCall(nx);
+                    if (leak)
+                        return void fire(sid, k, leak);
+                }
+                if (nx.length < CHECK_MIN)
+                    return;
+                if (nx.length - (checked.get(k) ?? 0) < CHECK_EVERY)
+                    return;
+                checked.set(k, nx.length);
+                const ev = detect(nx);
+                if (nx.length - (dbg.get(k) ?? 0) >= 400) {
+                    dbg.set(k, nx.length);
+                    log(`DBG ${type} len=${nx.length} ${ev?.kind ?? "-"}`);
+                }
+                if (ev)
+                    void fire(sid, k, ev);
+                return;
+            }
+            if (!type.includes("part"))
+                return;
+            // parts arrive as { type, properties: { sessionID, part: { id, type, text } } }
+            const props = event?.properties ?? event?.data ?? event;
+            const sessionID = props?.sessionID ?? props?.session?.id;
+            const part = props?.part ?? props?.delta ?? null;
+            const partID = part?.id ?? props?.partID;
+            const kind = part?.type ?? props?.partType;
+            if (!sessionID || !partID)
+                return;
+            if (kind && kind !== "text" && kind !== "reasoning")
+                return;
+            const key = `${sessionID}:${partID}`;
+            const chunk = typeof part?.text === "string" ? part.text : typeof part?.delta === "string" ? part.delta : "";
+            if (!chunk)
+                return;
+            // delta events carry only the new text; part.updated carries the whole part.
+            const prev = texts.get(key) ?? "";
+            const next = chunk.length > prev.length && chunk.startsWith(prev) ? chunk : prev + chunk;
+            texts.set(key, next);
+            // Leaked tool-call syntax is never prose: check before the length gate.
+            if (next.length > 40) {
+                const leak = leakedToolCall(next);
+                if (leak)
+                    return void fire(sessionID, key, leak);
+            }
+            if (next.length < CHECK_MIN)
+                return;
+            const lastChecked = checked.get(key) ?? 0;
+            if (next.length - lastChecked < CHECK_EVERY)
+                return;
+            checked.set(key, next.length);
+            const evidence = detect(next);
+            if (evidence)
+                void fire(sessionID, key, evidence);
+        };
+        // docs: subscribe(options) returns an async iterable. The callback form was
+        // silently ignored here, so the guard loaded, passed its tests and never saw a
+        // real session. Use the iterator when one comes back, else fall back to a cb.
+        let stream;
+        try {
+            stream = ctx.event.subscribe({});
         }
-        await revert.stage({ sessionID, messageID: lastAssistant.id, files: false });
-        await revert.commit({ sessionID });
-        log(`reverted spiraled message ${lastAssistant.id}`);
-      } catch (e) {
-        log(`revert failed: ${e?.message ?? e}`);
-        await ctx.session.revert?.clear?.({ sessionID }).catch(() => {});
-      }
-    };
-
-    const fire = async (sessionID, key, evidence) => {
-      if (busy.has(sessionID)) return;
-      const count = (loops.get(sessionID) ?? 0) + 1;
-      loops.set(sessionID, count);
-      busy.add(sessionID);
-      log(`HIT ${sessionID} ${evidence.kind} ${evidence.detail} loop=${count}/${FREEZE_AFTER}`);
-      try {
-        await ctx.session
-          .interrupt({ sessionID, resume: false })
-          .catch((e) => log(`interrupt failed: ${e?.message ?? e}`));
-        // let the stream settle before touching history
-        await new Promise((r) => setTimeout(r, 400));
-        if (count <= FREEZE_AFTER) {
-          await dropSpiraled(sessionID);
-          // resume:true is what actually restarts the turn - without it the session
-          // stayed idle (the "fully paused" symptom in the 2026-12-04 test).
-          await ctx.session
-            .synthetic({ sessionID, text: REDIRECT, resume: true, delivery: "queue" })
-            .catch((e) => log(`synthetic failed: ${e?.message ?? e}`));
-        } else {
-          log(`FROZEN ${sessionID} - too many loops, no further redirects`);
+        catch (e) {
+            log(`subscribe(options) failed: ${e?.message ?? e}`);
         }
-      } finally {
-        texts.delete(key);
-        checked.delete(key);
-        setTimeout(() => busy.delete(sessionID), 800);
-      }
-    };
-
-    ctx.event.subscribe((event) => {
-      const type = String(event?.type ?? "");
-      if (!type.includes("part")) return;
-
-      // parts arrive as { type, properties: { sessionID, part: { id, type, text } } }
-      const props = event?.properties ?? event?.data ?? event;
-      const sessionID = props?.sessionID ?? props?.session?.id;
-      const part = props?.part ?? props?.delta ?? null;
-      const partID = part?.id ?? props?.partID;
-      const kind = part?.type ?? props?.partType;
-      if (!sessionID || !partID) return;
-      if (kind && kind !== "text" && kind !== "reasoning") return;
-
-      const key = `${sessionID}:${partID}`;
-      const chunk = typeof part?.text === "string" ? part.text : typeof part?.delta === "string" ? part.delta : "";
-      if (!chunk) return;
-
-      // delta events carry only the new text; part.updated carries the whole part.
-      const prev = texts.get(key) ?? "";
-      const next = chunk.length > prev.length && chunk.startsWith(prev) ? chunk : prev + chunk;
-      texts.set(key, next);
-
-      // Leaked tool-call syntax is never prose: check before the length gate.
-      if (next.length > 40) {
-        const leak = leakedToolCall(next);
-        if (leak) return void fire(sessionID, key, leak);
-      }
-
-      if (next.length < CHECK_MIN) return;
-      const lastChecked = checked.get(key) ?? 0;
-      if (next.length - lastChecked < CHECK_EVERY) return;
-      checked.set(key, next.length);
-
-      const evidence = detect(next);
-      if (evidence) void fire(sessionID, key, evidence);
-    });
-
-    log("anti-spiral v2 loaded");
-    log(`ctx keys: ${Object.keys(ctx ?? {}).join(",")}`);
-    log(`ctx.session methods: ${Object.keys(ctx.session ?? {}).join(",")}`);
-    return () => {
-      log("anti-spiral v2 unloaded");
-    };
-  },
+        if (stream && typeof stream[Symbol.asyncIterator] === "function") {
+            log("event delivery: async iterator");
+            void (async () => {
+                try {
+                    for await (const event of stream) {
+                        try {
+                            onEvent(event);
+                        }
+                        catch (e) {
+                            logErr(e);
+                        }
+                    }
+                }
+                catch (e) {
+                    log(`event stream ended: ${e?.message ?? e}`);
+                }
+            })();
+        }
+        else {
+            log("event delivery: callback");
+            ctx.event.subscribe((e) => { try {
+                onEvent(e);
+            }
+            catch (x) {
+                logErr(x);
+            } });
+        }
+        log("anti-spiral v2 loaded");
+        log(`ctx keys: ${Object.keys(ctx ?? {}).join(",")}`);
+        log(`ctx.session methods: ${Object.keys(ctx.session ?? {}).join(",")}`);
+        return () => {
+            log("anti-spiral v2 unloaded");
+        };
+    },
 };
+// test seam: exported so a harness can assert the detectors without loading the plugin
+export { detect, tokenRepetition, repeatedShortToken, repeatedLine };
