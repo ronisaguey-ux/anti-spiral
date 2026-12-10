@@ -103,7 +103,11 @@ function repeatedLine(text, times = 4) {
   const counts = new Map();
   for (const raw of text.split("\n")) {
     const line = normLine(raw);
-    if (line.length < 3) continue;
+    // A single word is content, not a spiral: "python" four times is a requirements
+    // listing or a fence tag, and on 2026-12-10 it reverted a real answer
+    // (msg_25eaf3f500014nwdsNTg08ab9p). Genuine short-line floods are caught by
+    // shortLineFlood, which needs 20+ lines; a repeated line needs at least two words.
+    if (line.length < 8 || !line.includes(" ")) continue;
     const n = (counts.get(line) ?? 0) + 1;
     if (n >= times) return { kind: "repeated line", detail: `"${line.slice(0, 40)}" x${n}`, len: line.length };
     counts.set(line, n);
