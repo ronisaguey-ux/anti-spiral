@@ -485,7 +485,10 @@ export default {
       ctx.event.subscribe((e) => { try { onEvent(e); } catch (x) { logErr(x); } });
     }
 
-    log("anti-spiral v2 loaded");
+    // Build tag: proves from the log which bundle a live server actually loaded. A
+    // server that caches its plugin modules keeps printing the old tag forever, so a
+    // "fixed" plugin is not live until this line shows the new one (2026-12-11).
+    log("anti-spiral v2 loaded build=2026-12-11.a");
     log(`ctx keys: ${Object.keys(ctx ?? {}).join(",")}`);
     log(`ctx.session methods: ${Object.keys(ctx.session ?? {}).join(",")}`);
     return () => {
