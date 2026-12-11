@@ -1,0 +1,10 @@
+{
+  "lang": "js",
+  "sha": "STAGED",
+  "short": "STAGED",
+  "repo": "anti-spiral",
+  "repo_path": "/home/roni/Roni_workspace/products/ai-tools/agents/anti-spiral",
+  "reason": "plugin ships as an ESM bundle with no type declarations so its harness is mjs",
+  "words": 15,
+  "at": "2026-12-10T14:09:53.865Z"
+}
