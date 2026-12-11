@@ -120,8 +120,15 @@ function tailDominance(text) {
   if (tail.length < 60) return null;
   for (const size of [10, 16, 24, 32]) {
     const phrase = tail.slice(-size);
+    // Whitespace and pure punctuation repeat in every indented block or table - on
+    // 2026-12-11 a run of ten spaces tripped this on a legitimate answer. A repetitive
+    // phrase has to carry letters to mean anything.
+    if (!/[a-z]/i.test(phrase)) continue;
+    // A short phrase occurs in ordinary prose ("the config", ", default=") far more
+    // easily than a long one, so the floor rises as the phrase shrinks.
+    const need = size <= 10 ? 7 : size <= 16 ? 6 : 4;
     const hits = tail.split(phrase).length - 1;
-    if (hits >= 4) return { kind: "tail dominance", detail: `"${phrase.slice(0, 24)}" x${hits}`, len: size };
+    if (hits >= need) return { kind: "tail dominance", detail: `"${phrase.slice(0, 24)}" x${hits}`, len: size };
   }
   return null;
 }
@@ -167,7 +174,10 @@ function tokenRepetition(text) {
     const n = (tri.get(g) ?? 0) + 1;
     // Owner's real spirals are one phrase said over and over, so a repeated
     // TRIgram stays cheap to trip: five in a window is already a loop.
-    if (n >= 5 && n / words.length >= 0.04) {
+    // Five occurrences was too loose: a findings report that lists "from shengcun
+    // live" five times is prose, not a loop (2026-12-11 false positive). A real
+    // phrase loop dominates a short window, so demand seven plus a larger share.
+    if (n >= 7 && n / words.length >= 0.06) {
       return { kind: "phrase repetition", detail: `"${g}" x${n}`, len: g.length };
     }
     tri.set(g, n);
