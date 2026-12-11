@@ -6,14 +6,15 @@
   "main": "dist/anti-spiral.js",
   "types": "dist/anti-spiral.d.ts",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "tsgo -p tsconfig.json",
+    "typecheck": "tsgo -p tsconfig.json --noEmit",
     "test": "npm run build && node test/anti-spiral.test.mjs",
-    "build:v2": "tsc -p tsconfig.plugin.json && mv -f dist/plugin-v2.js dist/plugin-v2.mjs && rm -f dist/plugin-v2.d.ts dist/package.json"
+    "build:v2": "tsgo -p tsconfig.plugin.json && mv -f dist/plugin-v2.js dist/plugin-v2.mjs && rm -f dist/plugin-v2.d.ts dist/package.json"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
-    "typescript": "^5.7.2"
+    "typescript": "^5.7.2",
+    "@typescript/native-preview": "^7.0.0-dev.20260707.2"
   },
   "license": "MIT"
 }
