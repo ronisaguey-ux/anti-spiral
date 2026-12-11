@@ -329,12 +329,18 @@ export default {
       }
     };
 
-    // Reverting deletes a real assistant message, so only unambiguous loops earn it.
-    // Weak signals (tail dominance, token/phrase repetition, low diversity) interrupt
-    // and redirect: on 2026-12-08 they reverted five legitimate answers.
+    // Only an unambiguous loop earns action at all. Weak signals (tail dominance, token
+    // repetition, short token burst, phrase repetition, low diversity) fired on ordinary
+    // prose - "roni" x12 in 94 words, "master" x17 in 138, at 2026-12-11 18:38 and 18:56 -
+    // and every hit interrupted the turn and injected a redirect, which resumes the session
+    // and reads to the owner as the agent yapping. Weak signals now log only.
     const STRONG = new Set(["repeated block", "repeated line", "short-line flood", "leaked tool call", "repeated tool call"]);
 
     const fire = async (sessionID, key, evidence) => {
+      if (!STRONG.has(evidence.kind)) {
+        log(`ignored weak signal ${evidence.kind} ${evidence.detail}`);
+        return;
+      }
       if (busy.has(sessionID)) return;
       // A hit right after another is the same spiral still draining its stream.
       if (Date.now() - (G.lastFire.get(sessionID) ?? 0) < 3000) return;
@@ -353,11 +359,7 @@ export default {
         // let the stream settle before touching history
         await new Promise((r) => setTimeout(r, 400));
         if (count <= FREEZE_AFTER) {
-          // Reverting deletes a real assistant message, so only unambiguous loops earn it.
-          // Weak signals (tail dominance, token/phrase repetition, low diversity) interrupt
-          // and redirect: on 2026-12-08 they reverted five legitimate answers.
-          if (STRONG.has(evidence.kind)) await dropSpiraled(sessionID);
-          else log(`redirect only (weak signal ${evidence.kind}) - not reverting`);
+          await dropSpiraled(sessionID);
           // resume:true is what actually restarts the turn - without it the session
           // stayed idle (the "fully paused" symptom in the 2026-12-04 test).
           await ctx.session
@@ -488,7 +490,7 @@ export default {
     // Build tag: proves from the log which bundle a live server actually loaded. A
     // server that caches its plugin modules keeps printing the old tag forever, so a
     // "fixed" plugin is not live until this line shows the new one (2026-12-11).
-    log("anti-spiral v2 loaded build=2026-12-11.a");
+    log("anti-spiral v2 loaded build=2026-12-11.b");
     log(`ctx keys: ${Object.keys(ctx ?? {}).join(",")}`);
     log(`ctx.session methods: ${Object.keys(ctx.session ?? {}).join(",")}`);
     return () => {
